@@ -1,6 +1,7 @@
 import os
 import pathlib
 import platform
+from itertools import chain
 from typing import Iterator, Optional
 
 from .common import Browser, OS, Version
@@ -334,41 +335,15 @@ def _setup_firefox_versions(browser_id: str) -> str:
             pass
 
 
-# get only unique browsers
 def _get_unique_browsers(winreg_key) -> Iterator[Browser]:
-    # get browsers from local machine
-    browsers_local_machine = _get_browsers_from_registry(winreg.HKEY_LOCAL_MACHINE,
-                                                         winreg.KEY_READ | winreg_key)
-
-    # get browsers from current user
-    browsers_current_user = _get_browsers_from_registry(winreg.HKEY_CURRENT_USER, winreg.KEY_READ)
-
-    # get browsers available in both places
-    duplicates = []
-    for browser_current_user in browsers_current_user:  # pragma: no cover
-        yield browser_current_user
-
-        for browser_local_machine in _get_browsers_from_registry(winreg.HKEY_LOCAL_MACHINE,
-                                                                 winreg.KEY_READ | winreg_key):
-            if browser_current_user == browser_local_machine:
-                duplicates.append(browser_local_machine)
-                continue
-
-    # filter for unique browsers
-    for browser_local_machine in browsers_local_machine:    # pragma: no cover
-        for duplicate in duplicates:
-            if duplicate == browser_local_machine:
-                browser_local_machine.clear()
-                break
-            elif browser_local_machine not in duplicates:
-                yield browser_local_machine
-                break
-
-    # get duckduckgo and filter for unique occurrence
-    for duckduckgo in _search_for_duckduckgo():
-        if duckduckgo not in duplicates:
-            duplicates.append(duckduckgo)
-            yield duckduckgo
+    """Yield each distinct installation once, preferring user registrations."""
+    user = _get_browsers_from_registry(winreg.HKEY_CURRENT_USER, winreg.KEY_READ)
+    machine = _get_browsers_from_registry(winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg_key)
+    seen: list[Browser] = []
+    for browser in chain(user, machine, _search_for_duckduckgo()):
+        if browser not in seen:
+            seen.append(browser.copy())
+            yield browser
 
 
 # search for duckduckgo browser

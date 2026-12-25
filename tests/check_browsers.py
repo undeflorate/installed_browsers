@@ -1,5 +1,6 @@
 import builtins
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict
 from unittest.mock import ANY, mock_open
@@ -38,6 +39,55 @@ match sys.platform:
     case OS.WINDOWS:
         import winreg
         MockWinreg = winreg
+
+
+@contextmanager
+def _mock_windows_browser_file():
+    # The registry and executable in the test case may not exist on this host.
+    with (
+        patch("winreg.OpenKey"),
+        patch("winreg.EnumKey", side_effect=["Browser", OSError]),
+        patch("installed_browsers.windows.os", spec=["stat"]),
+        patch("win32api.GetFileVersionInfo", return_value={"FileVersionMS": 65536, "FileVersionLS": 0}),
+    ):
+        yield
+
+
+EDGE = dict(name="msedge", description="Microsoft Edge", version="1.0", location=r"C:\Edge\msedge.exe")
+DUCK = dict(name="duckduckgo", description="DuckDuckGo", version="1.0", location=r"C:\Apps\DuckDuckGo.exe")
+OTHER = dict(name="unknown", description="Custom Browser", version="1.0", location=r"C:\User\browser.exe")
+OTHER_SYSTEM = dict(OTHER, location=r"C:\System\browser.exe")
+
+
+@pytest.mark.skipif(sys.platform != OS.WINDOWS, reason="windows-only")
+@pytest.mark.parametrize(
+    ("user", "machine", "appx", "expected"),
+    [
+        pytest.param([], [], [], [], id="empty"),
+        pytest.param([], [EDGE], [], [EDGE], id="machine-only"),
+        pytest.param([OTHER], [], [], [OTHER], id="user-only"),
+        pytest.param([OTHER], [EDGE], [], [OTHER, EDGE], id="no-overlap"),
+        pytest.param([OTHER], [OTHER, EDGE], [], [OTHER, EDGE], id="partial-overlap"),
+        pytest.param([EDGE], [EDGE], [], [EDGE], id="same-installation"),
+        pytest.param([OTHER], [OTHER_SYSTEM], [], [OTHER, OTHER_SYSTEM], id="distinct-paths"),
+        pytest.param([EDGE, EDGE], [DUCK, DUCK], [DUCK], [EDGE, DUCK], id="repeated-entries"),
+        pytest.param([DUCK], [], [DUCK], [DUCK], id="appx-overlap"),
+        pytest.param([], [EDGE], [DUCK], [EDGE, DUCK], id="appx-after-machine"),
+    ],
+)
+def test_windows_browser_enumeration(user, machine, appx, expected):
+    sources = {winreg.HKEY_CURRENT_USER: user, winreg.HKEY_LOCAL_MACHINE: machine}
+
+    def read_registry(tree, access):
+        return (browser.copy() for browser in sources[tree])
+
+    with (
+        patch("installed_browsers.windows._get_browsers_from_registry", side_effect=read_registry) as read,
+        patch("installed_browsers.windows._search_for_duckduckgo", return_value=iter(appx)),
+    ):
+        assert list(installed_browsers.browsers()) == expected
+        assert read.call_count == 2
+
 
 # check if given browser is installed in system
 @pytest.mark.parametrize(
@@ -225,8 +275,9 @@ def test_default_browser(mock_winreg_qv, mock_winreg_qve, mock_subprocess_get,
         case OS.WINDOWS:
             if browser == DEFAULT_BROWSER_WINDOWS_FIREFOX:
                 mock_winreg_qve.return_value = ["FirefoxURL-308046B0AF4A39CB"]
-                mock_winreg_qv.return_value = DEFAULT_BROWSER_WINDOWS_FIREFOX
-                assert installed_browsers.what_is_the_default_browser() == DEFAULT_BROWSER_WINDOWS_FIREFOX
+                mock_winreg_qv.return_value = r"C:\Program Files\Mozilla Firefox\firefox.exe,0"
+                with patch("winreg.OpenKey"):
+                    assert installed_browsers.what_is_the_default_browser() == DEFAULT_BROWSER_WINDOWS_FIREFOX
             elif browser == DEFAULT_BROWSER_WINDOWS_CHROME_CANARY:
                 mock_winreg_qve.return_value = ["ChromeSSHTM.308046B0AF4A39CB"]
                 mock_winreg_qv.return_value = DEFAULT_BROWSER_WINDOWS_CHROME_CANARY
@@ -463,7 +514,8 @@ def test_get_browser_details(mock_winreg_qv, browser: str, details: Dict):
         case OS.WINDOWS:
             mock_winreg_qv.side_effect = [details["description"], details["location"]]
             if browser in installed_browsers.windows.POSSIBLE_BROWSER_NAMES:
-                assert installed_browsers.give_me_details_of(browser) == details
+                with _mock_windows_browser_file():
+                    assert installed_browsers.give_me_details_of(browser) == details
             else:
                 assert installed_browsers.give_me_details_of(browser) == BROWSER_NOT_INSTALLED
 
@@ -648,7 +700,8 @@ class TestBrowserVersion:
             case OS.WINDOWS:
                 mock_winreg_qv.side_effect = [description, location]
                 if browser in installed_browsers.windows.POSSIBLE_BROWSER_NAMES:
-                    assert installed_browsers.get_version_of(browser) == version
+                    with _mock_windows_browser_file():
+                        assert installed_browsers.get_version_of(browser) == version
                 else:
                     assert installed_browsers.get_version_of(browser) == BROWSER_NOT_INSTALLED
 
